@@ -151,4 +151,45 @@ PYBIND11_MODULE(_nccl_ep, m) {
         });
       },
       py::arg("hook") = py::none());
+
+  m.def(
+      "_nccl_ep_dispatch_quantized",
+      &nccl_ep_dispatch_quantized,
+      py::arg("handle").none(false),
+      py::arg("tokens"),
+      py::arg("scales"),
+      py::arg("topk_weights"),
+      py::arg("out_tokens"),
+      py::arg("out_scales"),
+      py::arg("out_topk_weights"),
+      py::arg("out_topk_idx"),
+      ReleaseGil());
+
+  m.def(
+      "_nccl_ep_dispatch_backward_quantized",
+      &nccl_ep_dispatch_backward_quantized,
+      py::arg("handle").none(false),
+      py::arg("grad_tokens"),
+      py::arg("scales"),
+      py::arg("out_tokens"),
+      py::arg("out_scales"),
+      ReleaseGil());
+
+  m.def(
+      "_nccl_ep_combine_quantized",
+      &nccl_ep_combine_quantized,
+      py::arg("handle").none(false),
+      py::arg("expert_tokens"),
+      py::arg("out_tokens"),
+      ReleaseGil());
+
+  m.def(
+      "_nccl_ep_combine_backward_quantized",
+      &nccl_ep_combine_backward_quantized,
+      py::arg("handle").none(false),
+      py::arg("grad_tokens"),
+      py::arg("grad_topk_weights"),
+      py::arg("out_tokens"),
+      py::arg("out_topk_weights"),
+      ReleaseGil());
 }

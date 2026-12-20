@@ -1,6 +1,7 @@
 # Owner(s): ["oncall: distributed"]
 
 
+import copy
 import gc
 import importlib.util
 import logging
@@ -10,9 +11,9 @@ import sys
 import threading
 import time
 import unittest
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from datetime import timedelta
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 import torch.distributed as dist
@@ -2572,6 +2573,274 @@ class TokenSwitchAbandonShrinkGrowTest(MultiProcessTestCase):
             finally:
                 if dist.is_initialized():
                     dist.destroy_process_group()
+
+
+class TestRoutingUpdate(TestCase):
+    hw_classification = HardwareClassification.GENERIC
+
+    def test_update_reuses_handle_and_normalizes_topk_idx(self):
+        native = Mock()
+        handle = native._NcclEpHandle.create.return_value
+        seen = []
+        noncontig = torch.arange(8, dtype=torch.int64).view(2, 4).t()
+        self.assertFalse(noncontig.is_contiguous())
+        counts = torch.zeros(1, dtype=torch.int32)
+
+        def create(group, ids, out_counts, layout, alignment):
+            seen.append(ids)
+            return handle
+
+        def update(native_handle, ids, out_counts):
+            self.assertIs(native_handle, handle)
+            self.assertIsNot(out_counts, counts)
+            seen.append(ids)
+            out_counts.fill_(3)
+
+        native._NcclEpHandle.create.side_effect = create
+        native._nccl_ep_update_handle.side_effect = update
+        with patch(
+            "torch.distributed._token_switch._import_nccl_ep", return_value=native
+        ):
+            switch = TokenSwitchNCCL(Mock(), 2, 4, 4, 128)
+            routing = switch.create_routing(noncontig, counts, layout="flat")
+            updated = switch.update_routing(routing, noncontig)
+        self.assertEqual(len(seen), 2)
+        for tensor in seen:
+            self.assertTrue(tensor.is_contiguous())
+            self.assertEqual(tensor, noncontig)
+        self.assertEqual(counts, torch.full_like(counts, 3))
+        self.assertIs(updated.handle, handle)
+        self.assertEqual(updated.layout, routing.layout)
+
+    def test_routing_dataclass_compatibility_and_isolation(self):
+        handle = object()
+        idx = torch.zeros(1, dtype=torch.int64)
+        r1 = Routing(handle, idx)
+        self.assertEqual(r1, Routing(handle, idx))
+        self.assertEqual(hash(r1), hash(Routing(handle, idx)))
+        self.assertFalse(hasattr(r1, "_opaque_handle"))
+        self.assertEqual(
+            replace(r1, layout="expert_major"), Routing(handle, idx, "expert_major")
+        )
+
+        native = Mock()
+        counts = torch.zeros(2, dtype=torch.int32)
+        with patch(
+            "torch.distributed._token_switch._import_nccl_ep", return_value=native
+        ):
+            switch = TokenSwitchNCCL(Mock(), 2, 4, 4, 128)
+            nccl_routing = switch.create_routing(
+                torch.zeros(4, 1, dtype=torch.int64), counts, layout="flat"
+            )
+            nccl_replaced = replace(nccl_routing, layout="expert_major")
+            self.assertIs(nccl_replaced._opaque_handle, nccl_routing._opaque_handle)
+            self.assertIs(nccl_replaced._per_expert_token_counts, counts)
+            self.assertEqual(copy.copy(nccl_routing), nccl_routing)
+            nccl_fields = {f.name: f for f in fields(type(nccl_routing))}
+            self.assertTrue(nccl_fields["_opaque_handle"].kw_only)
+            self.assertTrue(nccl_fields["_per_expert_token_counts"].kw_only)
+
+            rebound = replace(nccl_routing, handle=object())
+            self.assertIsNot(rebound._opaque_handle, nccl_routing._opaque_handle)
+            self.assertIsNone(rebound._per_expert_token_counts)
+
+            updated = switch.update_routing(
+                nccl_routing, torch.ones(4, 1, dtype=torch.int64)
+            )
+        self.assertIn("_NCCLRouting", repr(nccl_routing))
+        self.assertEqual(copy.copy(nccl_routing), nccl_routing)
+        self.assertNotEqual(nccl_routing, updated)
+        self.assertIsInstance(hash(nccl_routing), int)
+
+
+def _source_rows(rank):
+    return torch.arange(16, device="cuda") + 16 * rank + 1
+
+
+@requires_nccl_ep()
+class TokenSwitchRoutingTest(MultiProcContinuousTest):
+    hw_classification = HardwareClassification.CUDA
+
+    @classmethod
+    def backend_str(cls, device):
+        return "nccl"
+
+    def _switch(self, max_token_bytes=128, max_recv_tokens_per_rank=None, **kwargs):
+        torch.cuda.set_device(self.rank)
+        if max_recv_tokens_per_rank is None:
+            max_recv_tokens_per_rank = self.world_size * 16
+        switch = TokenSwitchNCCL(
+            dist.distributed_c10d._get_default_group(),
+            self.world_size * NCCL_EXPERTS_PER_RANK,
+            16,
+            max_recv_tokens_per_rank,
+            max_token_bytes,
+            **kwargs,
+        )
+        self.addCleanup(switch.close)
+        return switch
+
+    def _routing(self, switch, dtype, layout="flat", **kwargs):
+        ids = torch.full(
+            (16, 1), self.rank * NCCL_EXPERTS_PER_RANK, device="cuda", dtype=dtype
+        )
+        counts = torch.zeros(NCCL_EXPERTS_PER_RANK, device="cuda", dtype=torch.int32)
+        routing = switch.create_routing(ids, counts, layout=layout, **kwargs)
+        return ids, counts, routing
+
+    def _phase_destination(self, phase, rank=None):
+        if rank is None:
+            rank = self.rank
+        step = phase // 2
+        if phase % 2:
+            return step % self.world_size
+        return (rank + step + 1) % self.world_size
+
+    def _phase_sources(self, phase):
+        return [
+            source
+            for source in range(self.world_size)
+            if self._phase_destination(phase, source) == self.rank
+        ]
+
+    def _warmup(self, fn):
+        warmup = torch.cuda.Stream()
+        warmup.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(warmup):
+            for _ in range(3):
+                fn()
+        torch.cuda.current_stream().wait_stream(warmup)
+
+    def _check_received(self, received, sources):
+        values = received[:, 0].float()
+        values = values[values != 0].sort().values
+        empty = torch.empty(0, dtype=torch.int64, device="cuda")
+        expected = torch.cat([empty, *map(_source_rows, sources)]).float()
+        self.assertEqual(values, expected.sort().values, rtol=0, atol=0)
+
+    def _check_counts(self, counts, sources):
+        expected_counts = torch.zeros_like(counts)
+        expected_counts[0] = 16 * len(sources)
+        self.assertEqual(counts, expected_counts)
+
+    @skip_if_lt_x_gpu(2)
+    def test_changing_routes_eager_compile_and_graph(self):
+        self.addCleanup(torch._dynamo.reset)
+        for layout, dtype in (("flat", torch.int64), ("expert_major", torch.int32)):
+            torch._dynamo.reset()
+            switch = self._switch()
+            ids, counts, routing = self._routing(switch, dtype, layout)
+            self.assertFalse(hasattr(routing.handle, "update"))
+            with self.assertRaisesRegex(TypeError, "int32 or int64"):
+                switch.update_routing(routing, ids.float(), counts)
+            with self.assertRaisesRegex(ValueError, "original top-k shape"):
+                switch.update_routing(routing, ids[:8], counts)
+            with self.assertRaisesRegex(ValueError, "original device"):
+                switch.update_routing(routing, torch.zeros(16, 1, dtype=dtype), counts)
+            if layout == "expert_major":
+                with self.assertRaisesRegex(ValueError, "per-expert token counts"):
+                    switch.update_routing(routing, ids)
+
+            # Eager out= roundtrip + backward with changing routes on a side stream.
+            rows = _source_rows(self.rank)[:, None]
+            tokens = rows.expand(16, 64).to(torch.bfloat16)
+            weights = rows.float() / 128
+            capacity = self.world_size * 16
+            outputs = switch._alloc_dispatch_outputs(
+                routing, tokens, weights, capacity, 64, 1
+            )
+            combined = torch.zeros_like(tokens)
+            token_grads = torch.zeros_like(tokens)
+            weight_grads = torch.zeros_like(weights)
+            expert_grads = torch.zeros_like(outputs[0])
+            for phase in range(2):
+                dest = self._phase_destination(phase)
+                ids.fill_(dest * NCCL_EXPERTS_PER_RANK)
+                counts.fill_(-1)
+                updated = switch.update_routing(
+                    routing, ids, counts if layout == "expert_major" else None
+                )
+                for output in outputs:
+                    if output is not None:
+                        output.zero_()
+                switch.dispatch(updated, tokens, weights, out=outputs)
+                combined.zero_()
+                switch.combine(updated, outputs[0], out=combined)
+                token_grads.zero_()
+                weight_grads.zero_()
+                switch._dispatch_backward(
+                    updated, outputs[0], outputs[1], token_grads, weight_grads
+                )
+                expert_grads.zero_()
+                switch._combine_backward(updated, tokens, expert_grads)
+                self.assertEqual(combined, tokens, rtol=0, atol=0)
+                self.assertEqual(token_grads, tokens, rtol=0, atol=0)
+                self.assertEqual(weight_grads, weights, rtol=0, atol=0)
+                self.assertEqual(expert_grads, outputs[0], rtol=0, atol=0)
+                sources = self._phase_sources(phase)
+                self._check_received(outputs[0], sources)
+                self._check_counts(counts, sources)
+
+            # Fullgraph torch.compile + CUDA Graph replay with routing-sensitive grads.
+            grad_tokens = rows.expand(16, 64).to(torch.bfloat16).requires_grad_()
+            grad_weights = (rows.float() / 128).requires_grad_()
+            grad_tokens.grad = torch.zeros_like(grad_tokens)
+            grad_weights.grad = torch.zeros_like(grad_weights)
+            rank_scale = float(self.rank + 1)
+
+            def forward(t, w, cur_ids):
+                upd = switch.update_routing(routing, cur_ids, counts)
+                rec, sc, _ = switch.dispatch(upd, t, w, capacity)
+                scaled = (rec.float() * rank_scale).to(rec.dtype)
+                return switch.combine(upd, scaled), sc, rec
+
+            compiled = torch.compile(forward, fullgraph=True)
+
+            def train_step():
+                grad_tokens.grad.zero_()
+                grad_weights.grad.zero_()
+                out, sc, rec = compiled(grad_tokens, grad_weights, ids)
+                token_scale = grad_tokens.detach().float()
+                score_scale = rec.detach()[:, 0].float().view_as(sc) * rank_scale
+                loss = (out.float() * token_scale).sum() + (sc * score_scale).sum()
+                loss.backward()
+                return out, rec
+
+            def verify_phase(phase, out, rec):
+                dest_scale = float(self._phase_destination(phase) + 1)
+                expected = (rows.float() * dest_scale).expand(16, 64).to(torch.bfloat16)
+                self.assertEqual(out, expected, rtol=0, atol=0)
+                self.assertEqual(grad_tokens.grad, expected, rtol=0, atol=0)
+                self.assertEqual(
+                    grad_weights.grad, rows.float() * dest_scale, rtol=0, atol=0
+                )
+                sources = self._phase_sources(phase)
+                self._check_received(rec, sources)
+                self._check_counts(counts, sources)
+
+            for phase in range(2):
+                ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
+                counts.fill_(-1)
+                out, rec = train_step()
+                verify_phase(phase, out, rec)
+            del out, rec
+
+            self._warmup(train_step)
+            graph = torch.cuda.CUDAGraph()
+            self.addCleanup(graph.reset)
+            with torch.cuda.graph(graph):
+                out, rec = train_step()
+            for phase in range(self.world_size + 2):
+                ids.fill_(self._phase_destination(phase) * NCCL_EXPERTS_PER_RANK)
+                out.zero_()
+                counts.fill_(-1)
+                graph.replay()
+                verify_phase(phase, out, rec)
+            graph.reset()
+            del graph, out, rec
+            gc.collect()
+            switch.close()
+            gc.collect()
 
 
 if __name__ == "__main__":
